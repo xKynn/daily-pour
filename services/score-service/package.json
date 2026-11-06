@@ -1,0 +1,29 @@
+{
+  "name": "score-service",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "build": "node ../../scripts/build-service.cjs",
+    "start": "node dist/server.js",
+    "test": "tsx --test src/app.test.ts",
+    "test:integration": "tsx --test src/persistence.integration.ts",
+    "migrate": "tsx src/migrate.ts",
+    "dev": "tsx watch src/server.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "@aws-sdk/rds-signer": "3.1163.0",
+    "fastify": "^5.12.8",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
+    "esbuild": "0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

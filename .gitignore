@@ -1,16 +1,21 @@
 # dependencies
-/node_modules
+node_modules/
+/.deployment-tools/
 
 # next.js
 /.next/
+/.next-static/
+/.next-build-traces/
 /out/
 
 # production
 /build
+**/dist/
 
 # misc
 .DS_Store
 *.pem
+!services/score-service/certs/global-bundle.pem
 .npmrc
 
 # vercel

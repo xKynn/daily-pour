@@ -1,0 +1,51 @@
+# Use with: docker compose -f compose.yaml -f compose.backend.yaml ...
+services:
+  puzzle-service:
+    build:
+      context: .
+      dockerfile: services/Dockerfile
+      target: puzzle
+      args:
+        SERVICE: puzzle-service
+    image: daily-pour-puzzle:local
+    ports:
+      - "127.0.0.1:3101:3000"
+    init: true
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  score-service:
+    build:
+      context: .
+      dockerfile: services/Dockerfile
+      target: score
+      args:
+        SERVICE: score-service
+    image: daily-pour-score:local
+    environment:
+      DATABASE_URL: postgresql://daily_pour@postgres:5432/daily_pour
+      PUZZLE_SERVICE_URL: http://puzzle-service:3000
+    ports:
+      - "127.0.0.1:3102:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      puzzle-service:
+        condition: service_healthy
+    init: true
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

@@ -1,0 +1,338 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Temporary DailyPour backend: HTTP API Gateway via VPC link and Cloud Map to two Fargate services, with private IAM-authenticated RDS. No load balancer, NAT gateway, or Redis.",
+  "Metadata": {
+    "AWSToolsMetrics": {
+      "AWSAgentToolkit": "aws-cloudformation@3"
+    }
+  },
+  "Parameters": {
+    "PuzzleImage": {
+      "Type": "String",
+      "Default": "849705312353.dkr.ecr.us-east-1.amazonaws.com/daily-pour-images-puzzle@sha256:6a62291474c133f3c488cbe06cc16fd3026d4db853e92cc3732be181d896dfeb",
+      "AllowedPattern": ".+@sha256:[a-f0-9]{64}"
+    },
+    "ScoreImage": {
+      "Type": "String",
+      "Default": "849705312353.dkr.ecr.us-east-1.amazonaws.com/daily-pour-images-score@sha256:5b764f4432e3f367b4b2f95dc46d91756ce1e158d50ae7fbae1e38e2e9145bbd",
+      "AllowedPattern": ".+@sha256:[a-f0-9]{64}"
+    },
+    "PublicOrigin": {
+      "Type": "String",
+      "Default": "https://d3p3457c0mj96a.cloudfront.net",
+      "AllowedPattern": "https://[^/]+"
+    },
+    "TaskBoundaryArn": {
+      "Type": "String",
+      "Default": "arn:aws:iam::849705312353:policy/DailyPourTaskBoundary",
+      "AllowedPattern": "arn:aws:iam::[0-9]{12}:policy/DailyPourTaskBoundary"
+    },
+    "PuzzleCount": {
+      "Type": "Number",
+      "Default": 0,
+      "AllowedValues": [
+        0,
+        1
+      ]
+    },
+    "ScoreCount": {
+      "Type": "Number",
+      "Default": 0,
+      "AllowedValues": [
+        0,
+        1
+      ]
+    },
+    "AzA": {
+      "Type": "AWS::EC2::AvailabilityZone::Name",
+      "Default": "us-east-1a"
+    },
+    "AzB": {
+      "Type": "AWS::EC2::AvailabilityZone::Name",
+      "Default": "us-east-1b"
+    }
+  },
+  "Resources": {
+    "EncryptionKey": {
+      "Type": "AWS::KMS::Key",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Encrypt database storage, managed credentials and logs with a rotating customer key.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Description": "DailyPour database, audit and log encryption",
+        "EnableKeyRotation": true,
+        "KeyPolicy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AccountAdministration",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+                }
+              },
+              "Action": "kms:*",
+              "Resource": "*"
+            },
+            {
+              "Sid": "CloudWatchEncryption",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": {
+                  "Fn::Sub": "logs.${AWS::Region}.amazonaws.com"
+                }
+              },
+              "Action": [
+                "kms:Encrypt",
+                "kms:Decrypt",
+                "kms:ReEncrypt*",
+                "kms:GenerateDataKey*",
+                "kms:DescribeKey"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "ArnLike": {
+                  "kms:EncryptionContext:aws:logs:arn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/*"
+                  }
+                }
+              }
+            },
+            {
+              "Sid": "AuditEncryption",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "cloudtrail.amazonaws.com"
+              },
+              "Action": [
+                "kms:GenerateDataKey*",
+                "kms:DescribeKey"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-audit"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "AuditBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted management and ALB request audit records.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "${AWS::StackName}-audit-${AWS::AccountId}"
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "AuditRetention",
+              "Status": "Enabled",
+              "ExpirationInDays": 30,
+              "NoncurrentVersionExpiration": {
+                "NoncurrentDays": 30
+              },
+              "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": 1
+              }
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ],
+        "AccessControl": "Private"
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "ApiLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/apigateway/${AWS::StackName}"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Record request metadata only; never log cookies or request bodies.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "DatabaseLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/rds/instance/${AWS::StackName}-db/postgresql"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "MigrationLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/ecs/${AWS::StackName}/migration"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "PuzzleLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/ecs/${AWS::StackName}/puzzle"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "ScoreLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/ecs/${AWS::StackName}/score"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    }
+  }
+}

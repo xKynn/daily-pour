@@ -45,10 +45,16 @@ const PARTICLE_R = 0.04;
 const STEP = 1 / 60;
 const WATER_R = 14;
 const WATER_T = 0.48;
-/** Metaball samples every 2px. Full-res was the frame-time hog; 2px still reads smooth. */
-const WATER_CELL = 2;
+/** A 3px field reduces canvas uploads and splat work; upscale with smoothing. */
+const WATER_CELL = 3;
 const WATER_GW = Math.ceil(W / WATER_CELL);
 const WATER_GH = Math.ceil(H / WATER_CELL);
+// Index by squared distance so particle splats need no square roots per pixel.
+const SPLAT_SAMPLES = 1024;
+const SPLAT_KERNEL = Float32Array.from({ length: SPLAT_SAMPLES + 1 }, (_, i) => {
+  const weight = 1 - Math.sqrt(i / SPLAT_SAMPLES);
+  return weight * weight;
+});
 
 function roundRect(
   ctx: CanvasRenderingContext2D,
@@ -254,6 +260,8 @@ export default function GameCanvas({
       const ps = world.CreateParticleSystem(psd);
 
       const pd = new box2D.b2ParticleDef();
+      // Keep the falling stream free-flowing; receiving-pool drag below
+      // dissipates impact energy without thickening liquid in flight.
       pd.flags = box2D.b2_waterParticle;
       const tmpPos = new box2D.b2Vec2(0, 0);
       const tmpVel = new box2D.b2Vec2(0, 0);
@@ -280,6 +288,9 @@ export default function GameCanvas({
       // Bubbles have no mass in LiquidFun: fading cannot disturb the pool.
       type Bubble = { x: number; y: number; age: number; size: number; lane: number; layer: number };
       const bubbles: Bubble[] = [];
+      // Shared local surface samples replace a full particle scan per bubble.
+      const foamSeats = new Float32Array(128);
+      const foamSeatWidth = 12 / foamSeats.length;
       let foamSurface = -1;
       let foamThickness = 0;
       let foamSprite: HTMLCanvasElement | null = null;
@@ -366,6 +377,7 @@ export default function GameCanvas({
       let tilt = 0;
       let volumeMl = 0;
       let maxSpeed = 0;
+      const jugVelocity = new box2D.b2Vec2(0, 0);
 
       const frame = (now: number): void => {
         if (disposed) return;
@@ -373,16 +385,19 @@ export default function GameCanvas({
         last = now;
         if (dtReal > 0) fpsEMA += (1 / dtReal - fpsEMA) * 0.05;
 
-        const targetTilt = pouringRef.current ? 1 : 0;
-        // Slow on purpose: a kinematic body teleported too fast flings the liquid.
-        const rate = pouringRef.current ? 1.8 : 0.7;
-        tilt += (targetTilt - tilt) * Math.min(1, dtReal * rate);
-        pivotVec.Set(JUG_X + tilt * JUG_REACH, JUG_Y);
-        jug.SetTransform(pivotVec, tilt * JUG_TILT);
-
         acc += dtReal;
         let guard = 0;
         while (acc >= STEP && guard < 4) {
+          // Move through every physics step so walls sweep with the fluid.
+          // Frame-based SetTransform jumps could put the floor past particles
+          // before the solver saw a collision, especially at low render FPS.
+          const targetTilt = pouringRef.current ? 1 : 0;
+          const rate = pouringRef.current ? 1.8 : 0.7;
+          const nextTilt = tilt + (targetTilt - tilt) * (1 - Math.exp(-rate * STEP));
+          const tiltSpeed = (nextTilt - tilt) / STEP;
+          jugVelocity.Set(tiltSpeed * JUG_REACH, 0);
+          jug.SetLinearVelocity(jugVelocity);
+          jug.SetAngularVelocity(tiltSpeed * JUG_TILT);
           const count = ps.GetParticleCount() as number;
           const heap = heapOf();
           const pp = rawPtr(ps.GetPositionBuffer() as object);
@@ -401,6 +416,12 @@ export default function GameCanvas({
                 const drag = Math.exp(-10 * STEP);
                 velocities[i * 2] *= drag;
                 velocities[i * 2 + 1] *= drag;
+              } else if (!inJug && y >= 0 && y <= WORLD_H && Math.abs(x) <= halfWorld(y)) {
+                // Dissipate impact energy in the receiving pool. Leave the
+                // airborne stream alone and retain enough motion for ripples.
+                const drag = Math.exp(-1.2 * STEP);
+                velocities[i * 2] *= drag;
+                velocities[i * 2 + 1] *= drag;
               } else if (!inJug && y > WORLD_H + PARTICLE_R && velocities[i * 2 + 1] < 0) {
                 // Assist the released stream toward the mouth while gravity
                 // supplies its vertical arc. Narrow vessels need the same aim.
@@ -412,6 +433,7 @@ export default function GameCanvas({
             }
           }
           world.Step(STEP, 8, 3, world.CalculateReasonableParticleIterations(STEP));
+          tilt = nextTilt;
           acc -= STEP;
           guard++;
         }
@@ -494,19 +516,24 @@ export default function GameCanvas({
             foamSurface = supportedSurface < 0 ? -1 : foamSurface < 0
               ? supportedSurface
               : Math.min(supportedSurface, foamSurface + 1.5 * dtReal);
+            foamSeats.fill(-1);
+            if (foamSurface >= 0 && bubbles.length > 0) {
+              for (let i = 0; i < nLive; i++) {
+                const x = positions[i * 2], y = positions[i * 2 + 1];
+                if (y < 0 || y > foamSurface || Math.abs(x) > halfWorld(y)) continue;
+                const vx = velocities[i * 2], vy = velocities[i * 2 + 1];
+                if (vx * vx + vy * vy > 4) continue;
+                const first = Math.max(0, Math.ceil((x - 0.3 + 6) / foamSeatWidth - 0.5));
+                const last = Math.min(foamSeats.length - 1, Math.floor((x + 0.3 + 6) / foamSeatWidth - 0.5));
+                for (let seat = first; seat <= last; seat++) foamSeats[seat] = Math.max(foamSeats[seat], y);
+              }
+            }
             for (let b = bubbles.length - 1; b >= 0; b--) {
               const bubble = bubbles[b];
               bubble.age += dtReal;
               if (bubble.age > recipe.life) { bubbles.splice(b, 1); continue; }
-              // Follow the nearby packed liquid, excluding airborne splashes.
-              let surface = -1;
-              for (let i = 0; i < nLive; i++) {
-                const x = positions[i * 2];
-                const y = positions[i * 2 + 1];
-                if (Math.abs(x - bubble.x) > 0.3 || y < 0 || foamSurface < 0 || y > foamSurface) continue;
-                if (Math.abs(x) > halfWorld(y) || Math.hypot(velocities[i * 2], velocities[i * 2 + 1]) > 2) continue;
-                surface = Math.max(surface, y);
-              }
+              const seatIndex = Math.max(0, Math.min(foamSeats.length - 1, Math.floor((bubble.x + 6) / foamSeatWidth)));
+              const surface = foamSeats[seatIndex];
               if (surface >= 0) {
                 const seat = surface + PARTICLE_R * 0.7 + foamThickness * bubble.layer;
                 bubble.y += Math.max(-1.5 * dtReal, Math.min(recipe.rise * dtReal, seat - bubble.y));
@@ -579,6 +606,7 @@ export default function GameCanvas({
         waterField.fill(0);
         const R2 = WATER_R * WATER_R;
         const R = WATER_R;
+        const kernelScale = SPLAT_SAMPLES / R2;
         for (let i = 0; i < nLive; i++) {
           const [fx, fy] = toPx(view[i * 2], view[i * 2 + 1]);
           const x0 = Math.max(0, Math.floor((fx - R) / WATER_CELL));
@@ -592,8 +620,8 @@ export default function GameCanvas({
               const dy = (cy + 0.5) * WATER_CELL - fy;
               const d2 = dx * dx + dy * dy;
               if (d2 < R2) {
-                const w = 1 - Math.sqrt(d2) / WATER_R;
-                waterField[row + cx] += w * w;
+                const sample = (d2 * kernelScale) | 0;
+                waterField[row + cx] += SPLAT_KERNEL[sample];
               }
             }
           }

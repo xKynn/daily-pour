@@ -20,8 +20,15 @@ npm run dev
 
 ```sh
 npm run build
-npm start
 ```
+
+The build exports the static site to `out/` for S3 and CloudFront hosting.
+`npm start` is not used for this static export.
+
+On Windows, the build wrapper redirects Next.js diagnostic traces to
+`.next-build-traces/trace-<process>-<timestamp>.jsonl` and skips the old
+`.next/trace` during cleanup. This avoids a locked trace without changing its
+permissions or modifying Next.js dependencies.
 
 Stop the development server before building on Windows to avoid competing writes
 to the Next.js output directory.

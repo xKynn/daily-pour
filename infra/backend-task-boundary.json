@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"},
+    {"Effect":"Allow","Action":["ecr:BatchCheckLayerAvailability","ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],"Resource":"arn:aws:ecr:us-east-1:849705312353:repository/daily-pour-*"},
+    {"Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"arn:aws:logs:us-east-1:849705312353:log-group:/aws/ecs/daily-pour-*:*"},
+    {"Effect":"Allow","Action":"rds-db:connect","Resource":"arn:aws:rds-db:us-east-1:849705312353:dbuser:*/daily_pour_api"},
+    {"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":"arn:aws:secretsmanager:us-east-1:849705312353:secret:rds!db-*"},
+    {"Effect":"Allow","Action":"kms:Decrypt","Resource":"arn:aws:kms:us-east-1:849705312353:key/*","Condition":{"StringEquals":{"kms:ViaService":"secretsmanager.us-east-1.amazonaws.com","aws:ResourceTag/Project":"daily-pour"}}}
+  ]
+}

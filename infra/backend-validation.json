@@ -1,0 +1,29 @@
+{
+  "template": "backend.json",
+  "cfnLint": "1.60.0 passed",
+  "guardVersion": "3.2.1",
+  "guardStatus": "FAIL",
+  "failedRules": [
+    "EC2_SECURITY_GROUP_EGRESS_OPEN_TO_WORLD_RULE",
+    "NO_UNRESTRICTED_ROUTE_TO_IGW",
+    "RDS_ENHANCED_MONITORING_ENABLED",
+    "RDS_MASTER_USER_NAME_USES_SECURE_PARAMETER",
+    "RDS_MASTER_USER_NAME_USES_SECURE_SERVICE",
+    "RDS_MASTER_USER_NAME_NO_PLAINTEXT_PASSWORD",
+    "RDS_MASTER_USER_PASSWORD_USES_SECURE_PARAMETER",
+    "RDS_MULTI_AZ_SUPPORT",
+    "S3_BUCKET_DEFAULT_LOCK_ENABLED",
+    "S3_BUCKET_LOGGING_ENABLED",
+    "S3_BUCKET_REPLICATION_ENABLED",
+    "S3_BUCKET_SSL_REQUESTS_ONLY",
+    "CFN_NO_EXPLICIT_RESOURCE_NAMES",
+    "CLOUD_TRAIL_CLOUD_WATCH_LOGS_ENABLED",
+    "CLOUD_TRAIL_ENCRYPTION_ENABLED",
+    "CLOUDTRAIL_S3_DATAEVENTS_ENABLED",
+    "MULTI_REGION_CLOUD_TRAIL_ENABLED",
+    "IAM_NO_INLINE_POLICY_CHECK",
+    "IAM_POLICYDOCUMENT_NO_WILDCARD_RESOURCE"
+  ],
+  "note": "Guard findings require review; this is not a compliance approval or a deployed stack.",
+  "review": "SECURITY-REVIEW.md documents learning-environment exceptions and intrinsic-reference checks"
+}

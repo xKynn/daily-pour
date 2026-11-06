@@ -5,6 +5,7 @@ import GameCanvas, { type Tick } from "@/components/GameCanvas";
 import { randomPuzzle, type Puzzle } from "@/lib/game";
 import { getLiquid } from "@/lib/liquids";
 import { getVessel, VESSELS, type VesselId } from "@/lib/vessels";
+import { loadDailyPuzzle, submitPour, type DailyPuzzle, type ScoreReceipt } from "@/lib/api";
 
 const FALLBACK: Puzzle = {
   vesselId: "tumbler",
@@ -16,14 +17,23 @@ const FALLBACK: Puzzle = {
 };
 
 export default function Home(): React.JSX.Element {
-  // Fixed fallback for SSR/first paint (avoids hydration mismatch),
-  // then randomize on mount — every page refresh deals a new puzzle.
+  // Fixed first paint avoids hydration mismatch while the daily puzzle loads.
   const [puzzle, setPuzzle] = useState<Puzzle>(FALLBACK);
+  const [daily, setDaily] = useState<DailyPuzzle | null>(null);
+  const [dailyActive, setDailyActive] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [receipt, setReceipt] = useState<ScoreReceipt | null>(null);
+  const [apiMessage, setApiMessage] = useState("Loading today’s pour…");
+  const inputBlocked = useRef(true);
+  inputBlocked.current = loading || saving;
+  const submission = useRef<{ puzzleId: string; submissionId: string; settledMl: number } | null>(null);
   const [pouring, setPouring] = useState(false);
   const [pourUsed, setPourUsed] = useState(false);
   const pourPhase = useRef<"ready" | "pouring" | "complete">("ready");
   const changePour = useCallback((active: boolean): void => {
     if (active) {
+      if (inputBlocked.current) return;
       if (pourPhase.current !== "ready") return;
       pourPhase.current = "pouring";
       setPouring(true);
@@ -42,7 +52,25 @@ export default function Home(): React.JSX.Element {
   const [resetKey, setResetKey] = useState(0);
 
   useEffect(() => {
-    setPuzzle(randomPuzzle());
+    let active = true;
+    loadDailyPuzzle().then(next => {
+      if (!active) return;
+      setDaily(next); setPuzzle(next); setDailyActive(true);
+      const stored = window.localStorage.getItem(`dailypour:${next.id}:receipt`);
+      if (stored) {
+        try {
+          setReceipt(JSON.parse(stored) as ScoreReceipt);
+          setPourUsed(true);
+          pourPhase.current = "complete";
+          setApiMessage("Today’s score is already saved.");
+        } catch { window.localStorage.removeItem(`dailypour:${next.id}:receipt`); }
+      } else setApiMessage("Today’s challenge is ready. Your first saved attempt counts.");
+    }).catch(() => {
+      if (!active) return;
+      setPuzzle(randomPuzzle());
+      setApiMessage("Daily challenge unavailable. Practice pours are still available.");
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -51,7 +79,7 @@ export default function Home(): React.JSX.Element {
         const tag = (document.activeElement?.tagName || "").toLowerCase();
         if (!["button", "input", "select", "textarea"].includes(tag)) {
           e.preventDefault();
-          changePour(true);
+          if (!loading && !saving) changePour(true);
         }
       }
     };
@@ -70,7 +98,7 @@ export default function Home(): React.JSX.Element {
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", stop);
     };
-  }, [changePour]);
+  }, [changePour, loading, saving]);
 
   const onTick = useCallback((t: Tick) => {
     setStats(t);
@@ -83,24 +111,38 @@ export default function Home(): React.JSX.Element {
 
   const newPour = (): void => {
     setPuzzle(randomPuzzle());
+    setDailyActive(false); submission.current = null;
+    setApiMessage("Practice pour. Return to today’s challenge to save a score.");
     resetPour();
     setStats({ volumeMl: 0, settled: false, energy: 0, fps: 60, flowing: false });
     setResetKey((k) => k + 1);
   };
 
+  const savePour = async (): Promise<void> => {
+    if (!dailyActive || !daily || !pourUsed || !stats.settled || saving || receipt) return;
+    submission.current ??= { puzzleId: daily.id, submissionId: crypto.randomUUID(), settledMl: Math.min(puzzle.capacityMl, Math.max(0, stats.volumeMl)) };
+    setSaving(true);
+    setApiMessage("Saving your pour…");
+    try {
+      const saved = await submitPour(submission.current);
+      setReceipt(saved);
+      window.localStorage.setItem(`dailypour:${submission.current.puzzleId}:receipt`, JSON.stringify(saved));
+      setApiMessage(saved.ranked ? "Saved as today’s ranked attempt." : "Saved as an additional attempt.");
+    } catch { setApiMessage("Couldn’t save your pour. Retry uses the same submission, so it won’t save twice."); }
+    finally { setSaving(false); }
+  };
+
+  useEffect(() => {
+    if (dailyActive && pourUsed && stats.settled && !saving && !receipt) void savePour();
+  }, [dailyActive, pourUsed, stats.settled, saving, receipt]);
+
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-6xl flex-col gap-5 px-4 py-6 sm:px-6">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-amber-700">
-            DailyPour · v1 POC
-          </p>
-          <h1 className="font-display text-3xl font-black sm:text-4xl">
-            Pour to the line. <span className="text-amber-700">Trust nothing.</span>
-          </h1>
+          <h1 className="font-display text-3xl font-black sm:text-4xl">DailyPour</h1>
           <p className="mt-1 max-w-xl text-sm text-stone-600">
-            Every refresh deals a random vessel + liquid. Thick glass and bulb shapes lie about
-            volume. Watch the pour and stop at the target line.
+            Play today&apos;s challenge or try a practice pour. Release before liquid hits the fill line
           </p>
         </div>
       </header>
@@ -134,10 +176,6 @@ export default function Home(): React.JSX.Element {
                 {pct.toFixed(0)}%
               </span>
             </div>
-            <p className="mt-1 text-xs text-stone-400">
-              Capacity {puzzle.capacityMl} ml · the dashed line on the glass is the target, not a percentage
-              of height.
-            </p>
           </div>
 
         <div className="overflow-hidden rounded-2xl bg-white shadow-xl ring-1 ring-stone-200">
@@ -153,7 +191,7 @@ export default function Home(): React.JSX.Element {
           <div className="flex flex-wrap items-center gap-3 border-t border-stone-200 bg-amber-50/60 px-4 py-3">
             <button
               type="button"
-              disabled={pourUsed}
+              disabled={pourUsed || loading || saving}
               onPointerDown={(event) => {
                 event.currentTarget.setPointerCapture(event.pointerId);
                 changePour(true);
@@ -175,9 +213,10 @@ export default function Home(): React.JSX.Element {
             <button
               type="button"
               onClick={newPour}
+              disabled={loading || saving}
               className="rounded-xl bg-white px-5 py-3 text-sm font-bold text-stone-700 shadow ring-1 ring-stone-300 transition hover:bg-stone-100 active:scale-95"
             >
-              New Pour
+              Practice Pour
             </button>
             <p className="ml-auto hidden text-xs text-stone-500 sm:block">
               Hold <kbd className="rounded bg-white px-1.5 py-0.5 font-bold ring-1 ring-stone-300">Space</kbd> or
@@ -191,21 +230,39 @@ export default function Home(): React.JSX.Element {
         <aside className="flex flex-col gap-4">
           <div className="rounded-2xl bg-white p-4 shadow ring-1 ring-stone-200">
             <h2 className="text-xs font-bold uppercase tracking-widest text-stone-400">Today&apos;s pour</h2>
-            <label className="mt-3 block text-xs font-semibold text-stone-500" htmlFor="container-choice">Container</label>
-            <select
-              id="container-choice"
-              value={puzzle.vesselId}
-              onChange={(event) => {
-                const next = getVessel(event.target.value as VesselId);
-                resetPour();
-                setStats({ volumeMl: 0, settled: false, energy: 0, fps: 60, flowing: false });
-                setPuzzle((current) => ({ ...current, vesselId: next.id, capacityMl: next.capacityMl, targetMl: Math.round(next.capacityMl * current.targetFraction) }));
-                setResetKey((key) => key + 1);
-              }}
-              className="mt-1 w-full rounded-lg border border-stone-300 bg-amber-50 px-3 py-2 text-sm text-stone-800"
-            >
-              {VESSELS.map((choice) => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
-            </select>
+            <p className="mt-2 text-sm text-stone-600" role="status">{apiMessage}</p>
+            {daily && !dailyActive && !receipt && <button type="button" disabled={saving || loading}
+              onClick={() => {
+                setPuzzle(daily); setDailyActive(true); setReceipt(null); submission.current = null;
+                resetPour(); setStats({ volumeMl: 0, settled: false, energy: 0, fps: 60, flowing: false });
+                setResetKey(k => k + 1); setApiMessage("Today’s challenge. Your first saved attempt counts.");
+              }} className="mt-3 rounded-lg bg-amber-100 px-3 py-2 text-sm font-bold text-amber-900">
+              Today’s challenge
+            </button>}
+            {dailyActive && <p className="mt-3 text-sm font-bold text-amber-800" role="status">
+              {saving ? "Saving your score…" : receipt ? "Score saved" : "Complete the pour to save your score automatically."}
+            </p>}
+            {receipt && <p className="mt-2 text-lg font-bold">{receipt.score}/100 · {receipt.verdict}</p>}
+            {!dailyActive && <>
+              <label className="mt-3 block text-xs font-semibold text-stone-500" htmlFor="container-choice">Container</label>
+              <select
+                id="container-choice"
+                value={puzzle.vesselId}
+                disabled={loading || saving}
+                onChange={(event) => {
+                  const next = getVessel(event.target.value as VesselId);
+                  setDailyActive(false); submission.current = null;
+                  setApiMessage("Practice pour. Return to today’s challenge to save a score.");
+                  resetPour();
+                  setStats({ volumeMl: 0, settled: false, energy: 0, fps: 60, flowing: false });
+                  setPuzzle((current) => ({ ...current, vesselId: next.id, capacityMl: next.capacityMl, targetMl: Math.round(next.capacityMl * current.targetFraction) }));
+                  setResetKey((key) => key + 1);
+                }}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-amber-50 px-3 py-2 text-sm text-stone-800"
+              >
+                {VESSELS.map((choice) => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
+              </select>
+            </>}
             <p className="mt-1 text-xl font-black">{vessel.name}</p>
             <p className="text-sm text-stone-500">{vessel.blurb}</p>
             <div className="mt-3 flex items-center gap-3">
@@ -220,17 +277,8 @@ export default function Home(): React.JSX.Element {
             </div>
           </div>
 
-          <p className="px-1 text-sm text-stone-500">
-            Release before the line: liquid still in the air keeps falling into the glass.
-          </p>
-
         </aside>
       </section>
-
-      <footer className="pb-4 text-center text-xs text-stone-400">
-        DailyPour v1 · local POC — random puzzle per refresh · Next.js + Canvas 2D · microservices, daily
-        seeds &amp; leaderboard arrive in v2
-      </footer>
     </main>
   );
 }

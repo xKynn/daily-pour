@@ -1,0 +1,10 @@
+[
+  {"ParameterKey":"PuzzleImage","UsePreviousValue":true},
+  {"ParameterKey":"ScoreImage","UsePreviousValue":true},
+  {"ParameterKey":"PublicOrigin","UsePreviousValue":true},
+  {"ParameterKey":"TaskBoundaryArn","UsePreviousValue":true},
+  {"ParameterKey":"AzA","UsePreviousValue":true},
+  {"ParameterKey":"AzB","UsePreviousValue":true},
+  {"ParameterKey":"PuzzleCount","ParameterValue":"1"},
+  {"ParameterKey":"ScoreCount","ParameterValue":"1"}
+]

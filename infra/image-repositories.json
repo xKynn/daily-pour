@@ -1,0 +1,83 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "DailyPour private image repositories for puzzle and score service containers.",
+  "Metadata": {
+    "AWSToolsMetrics": {
+      "AWSAgentToolkit": "aws-cloudformation@3"
+    }
+  },
+  "Resources": {
+    "PuzzleImages": {
+      "Type": "AWS::ECR::Repository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Store immutable production backend images for Fargate deployments.",
+          "must": "Keep tags immutable, encrypt storage, and retain images on stack deletion."
+        }
+      },
+      "Properties": {
+        "RepositoryName": {
+          "Fn::Sub": "${AWS::StackName}-puzzle"
+        },
+        "ImageTagMutability": "IMMUTABLE",
+        "ImageScanningConfiguration": {
+          "ScanOnPush": true
+        },
+        "EncryptionConfiguration": {
+          "EncryptionType": "AES256"
+        },
+        "LifecyclePolicy": {
+          "LifecyclePolicyText": "{\"rules\":[{\"rulePriority\":1,\"description\":\"Remove untagged images after one day\",\"selection\":{\"tagStatus\":\"untagged\",\"countType\":\"sinceImagePushed\",\"countUnit\":\"days\",\"countNumber\":1},\"action\":{\"type\":\"expire\"}}]}"
+        }
+      }
+    },
+    "ScoreImages": {
+      "Type": "AWS::ECR::Repository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Store immutable production backend images for Fargate deployments.",
+          "must": "Keep tags immutable, encrypt storage, and retain images on stack deletion."
+        }
+      },
+      "Properties": {
+        "RepositoryName": {
+          "Fn::Sub": "${AWS::StackName}-score"
+        },
+        "ImageTagMutability": "IMMUTABLE",
+        "ImageScanningConfiguration": {
+          "ScanOnPush": true
+        },
+        "EncryptionConfiguration": {
+          "EncryptionType": "AES256"
+        },
+        "LifecyclePolicy": {
+          "LifecyclePolicyText": "{\"rules\":[{\"rulePriority\":1,\"description\":\"Remove untagged images after one day\",\"selection\":{\"tagStatus\":\"untagged\",\"countType\":\"sinceImagePushed\",\"countUnit\":\"days\",\"countNumber\":1},\"action\":{\"type\":\"expire\"}}]}"
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "PuzzleRepositoryUri": {
+      "Description": "Puzzle service image repository",
+      "Value": {
+        "Fn::GetAtt": [
+          "PuzzleImages",
+          "RepositoryUri"
+        ]
+      }
+    },
+    "ScoreRepositoryUri": {
+      "Description": "Score service image repository",
+      "Value": {
+        "Fn::GetAtt": [
+          "ScoreImages",
+          "RepositoryUri"
+        ]
+      }
+    }
+  }
+}

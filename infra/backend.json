@@ -1,0 +1,2362 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Temporary DailyPour backend: HTTP API Gateway via VPC link and Cloud Map to two Fargate services, with private IAM-authenticated RDS. No load balancer, NAT gateway, or Redis.",
+  "Metadata": {
+    "AWSToolsMetrics": {
+      "AWSAgentToolkit": "aws-cloudformation@3"
+    }
+  },
+  "Parameters": {
+    "PuzzleImage": {
+      "Type": "String",
+      "Default": "849705312353.dkr.ecr.us-east-1.amazonaws.com/daily-pour-images-puzzle@sha256:6a62291474c133f3c488cbe06cc16fd3026d4db853e92cc3732be181d896dfeb",
+      "AllowedPattern": ".+@sha256:[a-f0-9]{64}"
+    },
+    "ScoreImage": {
+      "Type": "String",
+      "Default": "849705312353.dkr.ecr.us-east-1.amazonaws.com/daily-pour-images-score@sha256:5b764f4432e3f367b4b2f95dc46d91756ce1e158d50ae7fbae1e38e2e9145bbd",
+      "AllowedPattern": ".+@sha256:[a-f0-9]{64}"
+    },
+    "PublicOrigin": {
+      "Type": "String",
+      "Default": "https://d3p3457c0mj96a.cloudfront.net",
+      "AllowedPattern": "https://[^/]+"
+    },
+    "TaskBoundaryArn": {
+      "Type": "String",
+      "Default": "arn:aws:iam::849705312353:policy/DailyPourTaskBoundary",
+      "AllowedPattern": "arn:aws:iam::[0-9]{12}:policy/DailyPourTaskBoundary"
+    },
+    "PuzzleCount": {
+      "Type": "Number",
+      "Default": 0,
+      "AllowedValues": [
+        0,
+        1
+      ]
+    },
+    "ScoreCount": {
+      "Type": "Number",
+      "Default": 0,
+      "AllowedValues": [
+        0,
+        1
+      ]
+    },
+    "AzA": {
+      "Type": "AWS::EC2::AvailabilityZone::Name",
+      "Default": "us-east-1a"
+    },
+    "AzB": {
+      "Type": "AWS::EC2::AvailabilityZone::Name",
+      "Default": "us-east-1b"
+    }
+  },
+  "Resources": {
+    "Vpc": {
+      "Type": "AWS::EC2::VPC",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Isolate the backend network.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "CidrBlock": "10.42.0.0/16",
+        "EnableDnsSupport": true,
+        "EnableDnsHostnames": true,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "InternetGateway": {
+      "Type": "AWS::EC2::InternetGateway",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Support task outbound access and the VPC origin prerequisite.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "GatewayAttachment": {
+      "Type": "AWS::EC2::VPCGatewayAttachment",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Attach Internet gateway without creating a NAT gateway.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "InternetGatewayId": {
+          "Ref": "InternetGateway"
+        }
+      }
+    },
+    "PublicRoutes": {
+      "Type": "AWS::EC2::RouteTable",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Allow public task subnet outbound access.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "InternetRoute": {
+      "Type": "AWS::EC2::Route",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Tasks pull images and publish logs using their public IPv4 addresses.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "RouteTableId": {
+          "Ref": "PublicRoutes"
+        },
+        "DestinationCidrBlock": "0.0.0.0/0",
+        "GatewayId": {
+          "Ref": "InternetGateway"
+        }
+      },
+      "DependsOn": "GatewayAttachment"
+    },
+    "PrivateRoutes": {
+      "Type": "AWS::EC2::RouteTable",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Private subnets have only local VPC routing.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PublicA": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate outbound task subnets from private database and load balancer subnets.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Ref": "AzA"
+        },
+        "CidrBlock": "10.42.0.0/24",
+        "MapPublicIpOnLaunch": false,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PublicAAssociation": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Explicit subnet routing.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "PublicA"
+        },
+        "RouteTableId": {
+          "Ref": "PublicRoutes"
+        }
+      }
+    },
+    "PrivateA": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate outbound task subnets from private database and load balancer subnets.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Ref": "AzA"
+        },
+        "CidrBlock": "10.42.10.0/24",
+        "MapPublicIpOnLaunch": false,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PrivateAAssociation": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Explicit subnet routing.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "PrivateA"
+        },
+        "RouteTableId": {
+          "Ref": "PrivateRoutes"
+        }
+      }
+    },
+    "PublicB": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate outbound task subnets from private database and load balancer subnets.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Ref": "AzB"
+        },
+        "CidrBlock": "10.42.1.0/24",
+        "MapPublicIpOnLaunch": false,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PublicBAssociation": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Explicit subnet routing.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "PublicB"
+        },
+        "RouteTableId": {
+          "Ref": "PublicRoutes"
+        }
+      }
+    },
+    "PrivateB": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate outbound task subnets from private database and load balancer subnets.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Ref": "AzB"
+        },
+        "CidrBlock": "10.42.11.0/24",
+        "MapPublicIpOnLaunch": false,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PrivateBAssociation": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Explicit subnet routing.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "PrivateB"
+        },
+        "RouteTableId": {
+          "Ref": "PrivateRoutes"
+        }
+      }
+    },
+    "PuzzleSecurity": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Only API Gateway VPC link interfaces can reach the application HTTP port; score can also fetch puzzles privately.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "GroupDescription": "DailyPour PuzzleSecurity",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 3000,
+            "ToPort": 3000,
+            "SourceSecurityGroupId": {
+              "Ref": "ApiLinkSecurity"
+            },
+            "Description": "API Gateway VPC link to application HTTP port"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 1,
+            "ToPort": 1,
+            "CidrIp": "127.0.0.1/32",
+            "Description": "Disable implicit unrestricted egress; explicit rules follow"
+          }
+        ]
+      }
+    },
+    "ScoreSecurity": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Only API Gateway VPC link interfaces can reach the application HTTP port; score can also fetch puzzles privately.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "GroupDescription": "DailyPour ScoreSecurity",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 3000,
+            "ToPort": 3000,
+            "SourceSecurityGroupId": {
+              "Ref": "ApiLinkSecurity"
+            },
+            "Description": "API Gateway VPC link to application HTTP port"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 1,
+            "ToPort": 1,
+            "CidrIp": "127.0.0.1/32",
+            "Description": "Disable implicit unrestricted egress; explicit rules follow"
+          }
+        ]
+      }
+    },
+    "PuzzleFromScore": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Allow score tasks to fetch puzzles through private DNS.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "GroupId": {
+          "Ref": "PuzzleSecurity"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 3000,
+        "ToPort": 3000,
+        "SourceSecurityGroupId": {
+          "Ref": "ScoreSecurity"
+        },
+        "Description": "Allow score tasks to fetch puzzles through private DNS."
+      }
+    },
+    "DbSecurity": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Keep Postgres private.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "GroupDescription": "DailyPour PostgreSQL only from score and migration tasks",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 5432,
+            "ToPort": 5432,
+            "SourceSecurityGroupId": {
+              "Ref": "ScoreSecurity"
+            },
+            "Description": "DbSecurity application ingress"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 1,
+            "ToPort": 1,
+            "CidrIp": "127.0.0.1/32",
+            "Description": "Disable implicit unrestricted egress; explicit rules follow"
+          }
+        ]
+      }
+    },
+    "EncryptionKey": {
+      "Type": "AWS::KMS::Key",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Encrypt database storage, managed credentials and logs with a rotating customer key.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Description": "DailyPour database, audit and log encryption",
+        "EnableKeyRotation": true,
+        "KeyPolicy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AccountAdministration",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+                }
+              },
+              "Action": "kms:*",
+              "Resource": "*"
+            },
+            {
+              "Sid": "CloudWatchEncryption",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": {
+                  "Fn::Sub": "logs.${AWS::Region}.amazonaws.com"
+                }
+              },
+              "Action": [
+                "kms:Encrypt",
+                "kms:Decrypt",
+                "kms:ReEncrypt*",
+                "kms:GenerateDataKey*",
+                "kms:DescribeKey"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "ArnLike": {
+                  "kms:EncryptionContext:aws:logs:arn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/*"
+                  }
+                }
+              }
+            },
+            {
+              "Sid": "AuditEncryption",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "cloudtrail.amazonaws.com"
+              },
+              "Action": [
+                "kms:GenerateDataKey*",
+                "kms:DescribeKey"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-audit"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "AuditBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted management and ALB request audit records.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "${AWS::StackName}-audit-${AWS::AccountId}"
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "AuditRetention",
+              "Status": "Enabled",
+              "ExpirationInDays": 30,
+              "NoncurrentVersionExpiration": {
+                "NoncurrentDays": 30
+              },
+              "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": 1
+              }
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ],
+        "AccessControl": "Private"
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "AuditBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Allow scoped audit services to write records.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Bucket": {
+          "Ref": "AuditBucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "RequireTLS",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "AuditBucket",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${AuditBucket.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            },
+            {
+              "Sid": "TrailAcl",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "cloudtrail.amazonaws.com"
+              },
+              "Action": "s3:GetBucketAcl",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "AuditBucket",
+                  "Arn"
+                ]
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-audit"
+                  }
+                }
+              }
+            },
+            {
+              "Sid": "TrailDelivery",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "cloudtrail.amazonaws.com"
+              },
+              "Action": "s3:PutObject",
+              "Resource": {
+                "Fn::Sub": "${AuditBucket.Arn}/trail/AWSLogs/${AWS::AccountId}/*"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "s3:x-amz-acl": "bucket-owner-full-control",
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-audit"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "AuditTrail": {
+      "Type": "AWS::CloudTrail::Trail",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Record backend management changes.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "TrailName": {
+          "Fn::Sub": "${AWS::StackName}-audit"
+        },
+        "S3BucketName": {
+          "Ref": "AuditBucket"
+        },
+        "S3KeyPrefix": "trail",
+        "KMSKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "IsLogging": true,
+        "EnableLogFileValidation": true,
+        "IncludeGlobalServiceEvents": true,
+        "IsMultiRegionTrail": false,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DependsOn": "AuditBucketPolicy"
+    },
+    "PuzzleLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/ecs/${AWS::StackName}/puzzle"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "ScoreLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/ecs/${AWS::StackName}/score"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "MigrationLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/ecs/${AWS::StackName}/migration"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "DatabaseLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Retain encrypted operational logs for seven days.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/rds/instance/${AWS::StackName}-db/postgresql"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "DbSubnets": {
+      "Type": "AWS::RDS::DBSubnetGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Place the database in private subnets.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "DBSubnetGroupDescription": "DailyPour private database subnets",
+        "SubnetIds": [
+          {
+            "Ref": "PrivateA"
+          },
+          {
+            "Ref": "PrivateB"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "DbParameters": {
+      "Type": "AWS::RDS::DBParameterGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Require TLS for every database connection.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Description": "DailyPour encrypted PostgreSQL connections",
+        "Family": "postgres18",
+        "Parameters": {
+          "rds.force_ssl": "1"
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "Database": {
+      "Type": "AWS::RDS::DBInstance",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Free-plan compatible Single-AZ learning database with one-day backups, forced TLS, managed owner credentials, and IAM app authentication.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "DBInstanceIdentifier": {
+          "Fn::Sub": "${AWS::StackName}-db"
+        },
+        "DBName": "dailypour",
+        "Engine": "postgres",
+        "EngineVersion": "18.6",
+        "DBInstanceClass": "db.t4g.micro",
+        "AllocatedStorage": "20",
+        "StorageType": "gp3",
+        "StorageEncrypted": true,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "ManageMasterUserPassword": true,
+        "MasterUserSecret": {
+          "KmsKeyId": {
+            "Fn::GetAtt": [
+              "EncryptionKey",
+              "Arn"
+            ]
+          }
+        },
+        "MasterUsername": "daily_pour_owner",
+        "EnableIAMDatabaseAuthentication": true,
+        "PubliclyAccessible": false,
+        "MultiAZ": false,
+        "BackupRetentionPeriod": 1,
+        "DeletionProtection": true,
+        "AutoMinorVersionUpgrade": true,
+        "DBSubnetGroupName": {
+          "Ref": "DbSubnets"
+        },
+        "DBParameterGroupName": {
+          "Ref": "DbParameters"
+        },
+        "VPCSecurityGroups": [
+          {
+            "Ref": "DbSecurity"
+          }
+        ],
+        "EnableCloudwatchLogsExports": [
+          "postgresql"
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          },
+          {
+            "Key": "created_by",
+            "Value": "rds-oss-skill"
+          },
+          {
+            "Key": "generation_model",
+            "Value": "codex"
+          }
+        ]
+      },
+      "DependsOn": "DatabaseLogs",
+      "DeletionPolicy": "Snapshot",
+      "UpdateReplacePolicy": "Snapshot"
+    },
+    "Cluster": {
+      "Type": "AWS::ECS::Cluster",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Run two small Fargate services.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "ClusterName": {
+          "Fn::Sub": "${AWS::StackName}"
+        },
+        "ClusterSettings": [
+          {
+            "Name": "containerInsights",
+            "Value": "disabled"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "Namespace": {
+      "Type": "AWS::ServiceDiscovery::PrivateDnsNamespace",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Allow score tasks to resolve puzzle task private addresses.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}.internal"
+        },
+        "Vpc": {
+          "Ref": "Vpc"
+        },
+        "Description": "DailyPour private service discovery",
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PuzzleDiscovery": {
+      "Type": "AWS::ServiceDiscovery::Service",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Publish puzzle task private IP addresses.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Name": "puzzle",
+        "DnsConfig": {
+          "NamespaceId": {
+            "Ref": "Namespace"
+          },
+          "DnsRecords": [
+            {
+              "Type": "A",
+              "TTL": 10
+            },
+            {
+              "Type": "SRV",
+              "TTL": 10
+            }
+          ],
+          "RoutingPolicy": "MULTIVALUE"
+        },
+        "HealthCheckCustomConfig": {
+          "FailureThreshold": 1
+        }
+      }
+    },
+    "ExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Constrain task access with a fixed administrator-created permissions boundary.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${AWS::StackName}-execution"
+        },
+        "Path": "/daily-pour/",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "PermissionsBoundary": {
+          "Ref": "TaskBoundaryArn"
+        },
+        "Policies": [
+          {
+            "PolicyName": "RuntimePermissions",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "ecr:GetAuthorizationToken",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr:BatchGetImage",
+                    "ecr:GetDownloadUrlForLayer",
+                    "ecr:BatchCheckLayerAvailability"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/daily-pour-*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": [
+                        "PuzzleLogs",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "ScoreLogs",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "MigrationLogs",
+                        "Arn"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "MigrationExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Constrain task access with a fixed administrator-created permissions boundary.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${AWS::StackName}-migration-execution"
+        },
+        "Path": "/daily-pour/",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "PermissionsBoundary": {
+          "Ref": "TaskBoundaryArn"
+        },
+        "Policies": [
+          {
+            "PolicyName": "RuntimePermissions",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "ecr:GetAuthorizationToken",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr:BatchGetImage",
+                    "ecr:GetDownloadUrlForLayer",
+                    "ecr:BatchCheckLayerAvailability"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/daily-pour-*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": [
+                        "PuzzleLogs",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "ScoreLogs",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "MigrationLogs",
+                        "Arn"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "secretsmanager:GetSecretValue",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Database",
+                      "MasterUserSecret.SecretArn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "kms:Decrypt",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "EncryptionKey",
+                      "Arn"
+                    ]
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "kms:ViaService": {
+                        "Fn::Sub": "secretsmanager.${AWS::Region}.amazonaws.com"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "ScoreTaskRole": {
+      "Type": "AWS::IAM::Role",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Constrain task access with a fixed administrator-created permissions boundary.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${AWS::StackName}-score-task"
+        },
+        "Path": "/daily-pour/",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "PermissionsBoundary": {
+          "Ref": "TaskBoundaryArn"
+        },
+        "Policies": [
+          {
+            "PolicyName": "RuntimePermissions",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "rds-db:connect",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/daily_pour_api"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PuzzleTaskRole": {
+      "Type": "AWS::IAM::Role",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Constrain task access with a fixed administrator-created permissions boundary.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${AWS::StackName}-puzzle-task"
+        },
+        "Path": "/daily-pour/",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "PermissionsBoundary": {
+          "Ref": "TaskBoundaryArn"
+        },
+        "Policies": [],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PuzzleTask": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Run a digest-pinned, non-root container with a read-only filesystem.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Family": {
+          "Fn::Sub": "${AWS::StackName}-puzzletask"
+        },
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "256",
+        "Memory": "512",
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "ExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "PuzzleTaskRole",
+            "Arn"
+          ]
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "app",
+            "Image": {
+              "Ref": "PuzzleImage"
+            },
+            "Essential": true,
+            "User": "1000",
+            "ReadonlyRootFilesystem": true,
+            "PortMappings": [
+              {
+                "ContainerPort": 3000,
+                "Protocol": "tcp"
+              }
+            ],
+            "Environment": [
+              {
+                "Name": "HOST",
+                "Value": "0.0.0.0"
+              },
+              {
+                "Name": "PORT",
+                "Value": "3000"
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "PuzzleLogs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "app"
+              }
+            },
+            "LinuxParameters": {
+              "InitProcessEnabled": true,
+              "Capabilities": {
+                "Drop": [
+                  "ALL"
+                ]
+              }
+            },
+            "StopTimeout": 30,
+            "HealthCheck": {
+              "Command": [
+                "CMD-SHELL",
+                "node -e \"fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+              ],
+              "Interval": 15,
+              "Timeout": 5,
+              "Retries": 3,
+              "StartPeriod": 30
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "ScoreTask": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Run a digest-pinned, non-root container with a read-only filesystem.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Family": {
+          "Fn::Sub": "${AWS::StackName}-scoretask"
+        },
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "256",
+        "Memory": "512",
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "ExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "ScoreTaskRole",
+            "Arn"
+          ]
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "app",
+            "Image": {
+              "Ref": "ScoreImage"
+            },
+            "Essential": true,
+            "User": "1000",
+            "ReadonlyRootFilesystem": true,
+            "PortMappings": [
+              {
+                "ContainerPort": 3000,
+                "Protocol": "tcp"
+              }
+            ],
+            "Environment": [
+              {
+                "Name": "HOST",
+                "Value": "0.0.0.0"
+              },
+              {
+                "Name": "PORT",
+                "Value": "3000"
+              },
+              {
+                "Name": "PGHOST",
+                "Value": {
+                  "Fn::GetAtt": [
+                    "Database",
+                    "Endpoint.Address"
+                  ]
+                }
+              },
+              {
+                "Name": "PGPORT",
+                "Value": "5432"
+              },
+              {
+                "Name": "PGDATABASE",
+                "Value": "dailypour"
+              },
+              {
+                "Name": "DB_TLS_CA",
+                "Value": "/app/certs/global-bundle.pem"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              },
+              {
+                "Name": "PGUSER",
+                "Value": "daily_pour_api"
+              },
+              {
+                "Name": "DB_AUTH",
+                "Value": "iam"
+              },
+              {
+                "Name": "PUZZLE_SERVICE_URL",
+                "Value": {
+                  "Fn::Sub": "http://puzzle.${AWS::StackName}.internal:3000"
+                }
+              },
+              {
+                "Name": "PUBLIC_ORIGIN",
+                "Value": {
+                  "Ref": "PublicOrigin"
+                }
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "ScoreLogs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "app"
+              }
+            },
+            "LinuxParameters": {
+              "InitProcessEnabled": true,
+              "Capabilities": {
+                "Drop": [
+                  "ALL"
+                ]
+              }
+            },
+            "StopTimeout": 30,
+            "HealthCheck": {
+              "Command": [
+                "CMD-SHELL",
+                "node -e \"fetch('http://127.0.0.1:3000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+              ],
+              "Interval": 15,
+              "Timeout": 5,
+              "Retries": 3,
+              "StartPeriod": 30
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "MigrationTask": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Run a digest-pinned, non-root container with a read-only filesystem.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Family": {
+          "Fn::Sub": "${AWS::StackName}-migrationtask"
+        },
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "256",
+        "Memory": "512",
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "MigrationExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "PuzzleTaskRole",
+            "Arn"
+          ]
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "app",
+            "Image": {
+              "Ref": "ScoreImage"
+            },
+            "Essential": true,
+            "User": "1000",
+            "ReadonlyRootFilesystem": true,
+            "PortMappings": [
+              {
+                "ContainerPort": 3000,
+                "Protocol": "tcp"
+              }
+            ],
+            "Environment": [
+              {
+                "Name": "HOST",
+                "Value": "0.0.0.0"
+              },
+              {
+                "Name": "PORT",
+                "Value": "3000"
+              },
+              {
+                "Name": "PGHOST",
+                "Value": {
+                  "Fn::GetAtt": [
+                    "Database",
+                    "Endpoint.Address"
+                  ]
+                }
+              },
+              {
+                "Name": "PGPORT",
+                "Value": "5432"
+              },
+              {
+                "Name": "PGDATABASE",
+                "Value": "dailypour"
+              },
+              {
+                "Name": "DB_TLS_CA",
+                "Value": "/app/certs/global-bundle.pem"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              },
+              {
+                "Name": "PGUSER",
+                "Value": "daily_pour_owner"
+              },
+              {
+                "Name": "BOOTSTRAP_IAM_USER",
+                "Value": "daily_pour_api"
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "MigrationLogs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "app"
+              }
+            },
+            "LinuxParameters": {
+              "InitProcessEnabled": true,
+              "Capabilities": {
+                "Drop": [
+                  "ALL"
+                ]
+              }
+            },
+            "StopTimeout": 30,
+            "Command": [
+              "node",
+              "dist/migrate.js"
+            ],
+            "Secrets": [
+              {
+                "Name": "PGPASSWORD",
+                "ValueFrom": {
+                  "Fn::Sub": "${Database.MasterUserSecret.SecretArn}:password::"
+                }
+              }
+            ]
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "PuzzleService": {
+      "Type": "AWS::ECS::Service",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Start at zero tasks; migrate before enabling the score service.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Cluster": {
+          "Ref": "Cluster"
+        },
+        "ServiceName": {
+          "Fn::Sub": "${AWS::StackName}-puzzle"
+        },
+        "LaunchType": "FARGATE",
+        "PlatformVersion": "1.4.0",
+        "TaskDefinition": {
+          "Ref": "PuzzleTask"
+        },
+        "DesiredCount": {
+          "Ref": "PuzzleCount"
+        },
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "ENABLED",
+            "Subnets": [
+              {
+                "Ref": "PublicA"
+              },
+              {
+                "Ref": "PublicB"
+              }
+            ],
+            "SecurityGroups": [
+              {
+                "Ref": "PuzzleSecurity"
+              }
+            ]
+          }
+        },
+        "DeploymentConfiguration": {
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          },
+          "MinimumHealthyPercent": 0,
+          "MaximumPercent": 200
+        },
+        "ServiceRegistries": [
+          {
+            "RegistryArn": {
+              "Fn::GetAtt": [
+                "PuzzleDiscovery",
+                "Arn"
+              ]
+            },
+            "Port": 3000
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      }
+    },
+    "ScoreService": {
+      "Type": "AWS::ECS::Service",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Start at zero tasks; migrate before enabling the score service.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Cluster": {
+          "Ref": "Cluster"
+        },
+        "ServiceName": {
+          "Fn::Sub": "${AWS::StackName}-score"
+        },
+        "LaunchType": "FARGATE",
+        "PlatformVersion": "1.4.0",
+        "TaskDefinition": {
+          "Ref": "ScoreTask"
+        },
+        "DesiredCount": {
+          "Ref": "ScoreCount"
+        },
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "ENABLED",
+            "Subnets": [
+              {
+                "Ref": "PublicA"
+              },
+              {
+                "Ref": "PublicB"
+              }
+            ],
+            "SecurityGroups": [
+              {
+                "Ref": "ScoreSecurity"
+              }
+            ]
+          }
+        },
+        "DeploymentConfiguration": {
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          },
+          "MinimumHealthyPercent": 0,
+          "MaximumPercent": 200
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ],
+        "ServiceRegistries": [
+          {
+            "RegistryArn": {
+              "Fn::GetAtt": [
+                "ScoreDiscovery",
+                "Arn"
+              ]
+            },
+            "Port": 3000
+          }
+        ]
+      }
+    },
+    "ScoreToDatabase": {
+      "Type": "AWS::EC2::SecurityGroupEgress",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Permit only the outbound application connection described by this rule.",
+          "must": "Keep database and HTTP traffic scoped to application security groups."
+        }
+      },
+      "Properties": {
+        "GroupId": {
+          "Ref": "ScoreSecurity"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 5432,
+        "ToPort": 5432,
+        "Description": "ScoreToDatabase",
+        "DestinationSecurityGroupId": {
+          "Ref": "DbSecurity"
+        }
+      }
+    },
+    "ScoreToPuzzle": {
+      "Type": "AWS::EC2::SecurityGroupEgress",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Permit only the outbound application connection described by this rule.",
+          "must": "Keep database and HTTP traffic scoped to application security groups."
+        }
+      },
+      "Properties": {
+        "GroupId": {
+          "Ref": "ScoreSecurity"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 3000,
+        "ToPort": 3000,
+        "Description": "ScoreToPuzzle",
+        "DestinationSecurityGroupId": {
+          "Ref": "PuzzleSecurity"
+        }
+      }
+    },
+    "PuzzleHttps": {
+      "Type": "AWS::EC2::SecurityGroupEgress",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Permit only the outbound application connection described by this rule.",
+          "must": "Keep database and HTTP traffic scoped to application security groups."
+        }
+      },
+      "Properties": {
+        "GroupId": {
+          "Ref": "PuzzleSecurity"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 443,
+        "ToPort": 443,
+        "Description": "PuzzleHttps",
+        "CidrIp": "0.0.0.0/0"
+      }
+    },
+    "ScoreHttps": {
+      "Type": "AWS::EC2::SecurityGroupEgress",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Permit only the outbound application connection described by this rule.",
+          "must": "Keep database and HTTP traffic scoped to application security groups."
+        }
+      },
+      "Properties": {
+        "GroupId": {
+          "Ref": "ScoreSecurity"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 443,
+        "ToPort": 443,
+        "Description": "ScoreHttps",
+        "CidrIp": "0.0.0.0/0"
+      }
+    },
+    "ApiLinkSecurity": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "VPC link interfaces initiate connections to application tasks; no inbound listener.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "GroupDescription": "DailyPour API Gateway private VPC link",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 1,
+            "ToPort": 1,
+            "CidrIp": "127.0.0.1/32",
+            "Description": "Disable implicit unrestricted egress; explicit rules follow"
+          }
+        ]
+      }
+    },
+    "ApiToPuzzle": {
+      "Type": "AWS::EC2::SecurityGroupEgress",
+      "Properties": {
+        "GroupId": {
+          "Ref": "ApiLinkSecurity"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 3000,
+        "ToPort": 3000,
+        "DestinationSecurityGroupId": {
+          "Ref": "PuzzleSecurity"
+        },
+        "Description": "Private API requests to puzzle tasks"
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Only permit application HTTP connections from API Gateway VPC link interfaces.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "ScoreDiscovery": {
+      "Type": "AWS::ServiceDiscovery::Service",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Publish puzzle task private IP addresses.",
+          "must": "Keep resources scoped to this learning environment; retain stateful data."
+        }
+      },
+      "Properties": {
+        "Name": "score",
+        "DnsConfig": {
+          "NamespaceId": {
+            "Ref": "Namespace"
+          },
+          "DnsRecords": [
+            {
+              "Type": "A",
+              "TTL": 10
+            },
+            {
+              "Type": "SRV",
+              "TTL": 10
+            }
+          ],
+          "RoutingPolicy": "MULTIVALUE"
+        },
+        "HealthCheckCustomConfig": {
+          "FailureThreshold": 1
+        }
+      }
+    },
+    "ApiToScore": {
+      "Type": "AWS::EC2::SecurityGroupEgress",
+      "Properties": {
+        "GroupId": {
+          "Ref": "ApiLinkSecurity"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 3000,
+        "ToPort": 3000,
+        "DestinationSecurityGroupId": {
+          "Ref": "ScoreSecurity"
+        },
+        "Description": "Private API requests to score tasks"
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Only permit application HTTP connections from API Gateway VPC link interfaces.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "HttpApi": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-api"
+        },
+        "ProtocolType": "HTTP",
+        "Tags": {
+          "Project": "daily-pour"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Public HTTPS front door; guest authentication and origin checks remain in the score application.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "ApiLink": {
+      "Type": "AWS::ApiGatewayV2::VpcLink",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-api-link"
+        },
+        "SubnetIds": [
+          {
+            "Ref": "PrivateA"
+          },
+          {
+            "Ref": "PrivateB"
+          }
+        ],
+        "SecurityGroupIds": [
+          {
+            "Ref": "ApiLinkSecurity"
+          }
+        ],
+        "Tags": {
+          "Project": "daily-pour"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Reach ECS task private IPs through Cloud Map without a load balancer.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "ApiLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/apigateway/${AWS::StackName}"
+        },
+        "RetentionInDays": 7,
+        "KmsKeyId": {
+          "Fn::GetAtt": [
+            "EncryptionKey",
+            "Arn"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "daily-pour"
+          }
+        ]
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Record request metadata only; never log cookies or request bodies.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "PuzzleIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "IntegrationType": "HTTP_PROXY",
+        "IntegrationMethod": "ANY",
+        "IntegrationUri": {
+          "Fn::GetAtt": [
+            "PuzzleDiscovery",
+            "Arn"
+          ]
+        },
+        "ConnectionType": "VPC_LINK",
+        "ConnectionId": {
+          "Ref": "ApiLink"
+        },
+        "PayloadFormatVersion": "1.0",
+        "TimeoutInMillis": 10000,
+        "RequestParameters": {
+          "overwrite:path": "$request.path"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "API Gateway discovers healthy ECS task IP and port registrations through Cloud Map.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "ScoreIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "IntegrationType": "HTTP_PROXY",
+        "IntegrationMethod": "ANY",
+        "IntegrationUri": {
+          "Fn::GetAtt": [
+            "ScoreDiscovery",
+            "Arn"
+          ]
+        },
+        "ConnectionType": "VPC_LINK",
+        "ConnectionId": {
+          "Ref": "ApiLink"
+        },
+        "PayloadFormatVersion": "1.0",
+        "TimeoutInMillis": 10000,
+        "RequestParameters": {
+          "overwrite:path": "$request.path"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "API Gateway discovers healthy ECS task IP and port registrations through Cloud Map.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "DailyPuzzleRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /api/puzzles/{proxy+}",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Sub": "integrations/${PuzzleIntegration}"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Expose only the application's public puzzle and guest submission routes.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "ScorePostRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /api/scores/{proxy+}",
+        "AuthorizationType": "NONE",
+        "Target": {
+          "Fn::Sub": "integrations/${ScoreIntegration}"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Expose only the application's public puzzle and guest submission routes.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    },
+    "ApiStage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "StageName": "$default",
+        "AutoDeploy": true,
+        "DefaultRouteSettings": {
+          "ThrottlingBurstLimit": 10,
+          "ThrottlingRateLimit": 5
+        },
+        "AccessLogSettings": {
+          "DestinationArn": {
+            "Fn::GetAtt": [
+              "ApiLogs",
+              "Arn"
+            ]
+          },
+          "Format": "{\"requestId\":\"$context.requestId\",\"routeKey\":\"$context.routeKey\",\"status\":\"$context.status\",\"integrationError\":\"$context.integrationErrorMessage\"}"
+        },
+        "Tags": {
+          "Project": "daily-pour"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Throttle the learning API and retain request metadata for troubleshooting.",
+          "must": "No ALB, NAT gateway, or Redis; preserve private database access."
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "ClusterName": {
+      "Description": "ECS cluster",
+      "Value": {
+        "Ref": "Cluster"
+      }
+    },
+    "MigrationTaskArn": {
+      "Description": "Run once before enabling score tasks",
+      "Value": {
+        "Ref": "MigrationTask"
+      }
+    },
+    "TaskSubnets": {
+      "Description": "Public task subnets without NAT",
+      "Value": {
+        "Fn::Join": [
+          ",",
+          [
+            {
+              "Ref": "PublicA"
+            },
+            {
+              "Ref": "PublicB"
+            }
+          ]
+        ]
+      }
+    },
+    "MigrationSecurityGroup": {
+      "Description": "Score and migration network access",
+      "Value": {
+        "Ref": "ScoreSecurity"
+      }
+    },
+    "DatabaseEndpoint": {
+      "Description": "Private RDS endpoint",
+      "Value": {
+        "Fn::GetAtt": [
+          "Database",
+          "Endpoint.Address"
+        ]
+      }
+    },
+    "ApiEndpoint": {
+      "Description": "HTTPS API origin for CloudFront /api/*",
+      "Value": {
+        "Fn::GetAtt": [
+          "HttpApi",
+          "ApiEndpoint"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "Region": "us-east-1",
+  "Tag": "build-20261106T005010Z",
+  "PuzzleRepository": "daily-pour-images-puzzle",
+  "ScoreRepository": "daily-pour-images-score",
+  "PuzzleImage": "849705312353.dkr.ecr.us-east-1.amazonaws.com/daily-pour-images-puzzle@sha256:6a62291474c133f3c488cbe06cc16fd3026d4db853e92cc3732be181d896dfeb",
+  "ScoreImage": "849705312353.dkr.ecr.us-east-1.amazonaws.com/daily-pour-images-score@sha256:5b764f4432e3f367b4b2f95dc46d91756ce1e158d50ae7fbae1e38e2e9145bbd",
+  "ScoreTag": "iam-20261106T012152Z"
+}
